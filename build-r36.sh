@@ -10,6 +10,14 @@
 #   CARN_HUNTDAT   path to your HUNTDAT folder (auto-detected otherwise)
 #   BUILD_DIR      build directory          (default build-arm64)
 #   OUT_DIR        package output directory (default dist-r36h)
+#   CARN_BUILDER   docker (default when Docker exists) | native
+#   CARN_DOCKER_IMAGE  builder image (default ubuntu:20.04)
+#
+# The default Docker build uses Ubuntu 20.04 (focal) on purpose:
+# ArkOS 2.0 ships glibc 2.30, and a 24.04-host cross build needs
+# GLIBC_2.38, so it refuses to start there. PortMaster's wiki
+# recommends the focal build env for exactly this compatibility
+# (a focal-built binary runs on 2.30 and on anything newer).
 #
 # Result (PortMaster layout):
 #   dist-r36h/Carnivores 2.sh      launcher (ports/ root)
@@ -31,19 +39,84 @@ die() { echo "ERRO: $*" >&2; exit 1; }
 SUDO=""
 [ "$(id -u)" -ne 0 ] && SUDO=sudo
 
+# ---------------------------------------------------------------- builder
+# Prefer building inside ubuntu:20.04 (focal) via Docker so the
+# result only needs glibc <= 2.30 (ArkOS 2.0) - see header note.
+# The container re-runs this script with CARN_IN_DOCKER=1.
+if [ "${CARN_IN_DOCKER:-}" != "1" ] && [ "${CARN_BUILDER:-auto}" != "native" ]; then
+    DOCKER_BIN=""
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        DOCKER_BIN="docker"
+    elif [ -x "/mnt/c/Program Files/Docker/Docker/resources/bin/docker.exe" ] \
+         && "/mnt/c/Program Files/Docker/Docker/resources/bin/docker.exe" info >/dev/null 2>&1; then
+        DOCKER_BIN="/mnt/c/Program Files/Docker/Docker/resources/bin/docker.exe"
+    fi
+    if [ -n "$DOCKER_BIN" ]; then
+        IMAGE="${CARN_DOCKER_IMAGE:-ubuntu:20.04}"
+        log "Docker detectado ($DOCKER_BIN): build ARM64 dentro de $IMAGE (focal, compativel com ArkOS 2.0)..."
+        "$DOCKER_BIN" pull "$IMAGE" >/dev/null 2>&1 || true
+        MOUNT_SRC="$REPO"
+        if command -v wslpath >/dev/null 2>&1; then
+            MOUNT_SRC="$(wslpath -w "$REPO" 2>/dev/null || echo "$REPO")"
+        fi
+        HUNTDAT_DOCKER=""
+        case "${CARN_HUNTDAT:-}" in
+            "$REPO"/*) HUNTDAT_DOCKER="/work/${CARN_HUNTDAT#"$REPO"/}" ;;
+            "") ;;
+            *) log "AVISO: CARN_HUNTDAT fora do repo nao e visivel no container; usando a deteccao automatica la dentro." ;;
+        esac
+        "$DOCKER_BIN" run --rm \
+            -v "$MOUNT_SRC:/work" \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e TZ=Etc/UTC \
+            -e CARN_IN_DOCKER=1 \
+            -e CARN_BUILDER=native \
+            -e CARN_SYSROOT=/work/.carn-sysroot-focal \
+            -e CARN_HUNTDAT="$HUNTDAT_DOCKER" \
+            -w /work "$IMAGE" \
+            bash ./build-r36.sh
+        log "Build em Docker ($IMAGE) concluido - pacote em $OUT_DIR"
+        log "Confira a linha 'GLIBC maximo' acima: deve ser <= 2.30 para rodar em ArkOS 2.0."
+        log "Build sem Docker (risco de glibc nova): CARN_BUILDER=native ./build-r36.sh"
+        exit 0
+    fi
+    log "AVISO: Docker nao encontrado - build nativo com o cross-compiler do host."
+    log "AVISO: se o host for Ubuntu 24.04+ (glibc >= 2.38), o binario NAO roda em ArkOS 2.0 (glibc 2.30)."
+    log "AVISO: instale Docker (recomendado) ou rode com CARN_BUILDER=native ./build-r36.sh aceitando o risco."
+fi
+
+# Inside the focal container the default apt sources 404 for
+# arm64 indexes: restrict them to amd64 and serve arm64 from the
+# ports mirror (focal is served there even after EOL).
+if [ "${CARN_IN_DOCKER:-}" = "1" ]; then
+    # Never let debconf prompt (tzdata etc.) hang the build.
+    export DEBIAN_FRONTEND=noninteractive
+    export TZ=Etc/UTC
+    sed -i 's|^deb http://|deb [arch=amd64] http://|g; s|^deb https://|deb [arch=amd64] https://|g' \
+        /etc/apt/sources.list 2>/dev/null || true
+    cat >> /etc/apt/sources.list <<'EOF'
+deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports focal main restricted universe multiverse
+deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports focal-updates main restricted universe multiverse
+deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports focal-backports main restricted universe multiverse
+deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports focal-security main restricted universe multiverse
+EOF
+    dpkg --add-architecture arm64 || true
+    apt-get update || log "AVISO: apt-get update retornou erro; seguindo com os indices disponiveis"
+fi
+
 # ---------------------------------------------------------------- deps
 if ! command -v aarch64-linux-gnu-g++ >/dev/null 2>&1; then
     log "Installando cross-compiler ARM64 (primeira vez demora)..."
     $SUDO dpkg --add-architecture arm64 || true
     $SUDO apt-get update
-    $SUDO apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake pkg-config
+    $SUDO apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake pkg-config file binutils
 fi
 command -v cmake >/dev/null || die "cmake nao encontrado; instale com: sudo apt install cmake"
 
 # ---------------------------------------------------------------- sysroot
 SYSLIB="$SYSROOT/usr/lib/aarch64-linux-gnu"
 need_download=1
-[ -e "$SYSLIB/libSDL2.so" ] && [ -e "$SYSLIB/libpulse.so.0" ] && [ -e "$SYSLIB/libffi.so.8" ] && [ -e "$SYSROOT/usr/include/GLES3/gl3.h" ] && need_download=0
+[ -e "$SYSLIB/libSDL2.so" ] && [ -e "$SYSLIB/libpulse.so.0" ] && ([ -e "$SYSLIB/libffi.so.8" ] || [ -e "$SYSLIB/libffi.so.7" ]) && [ -e "$SYSROOT/usr/include/GLES3/gl3.h" ] && need_download=0
 if [ "$need_download" = 1 ]; then
     log "Baixando bibliotecas ARM64 para $SYSROOT ..."
     mkdir -p "$SYSROOT"
@@ -58,7 +131,7 @@ if [ "$need_download" = 1 ]; then
             libxss1:arm64 libwayland-client0:arm64 libwayland-cursor0:arm64 \
             libwayland-egl1:arm64 libxkbcommon0:arm64 libdecor-0-0:arm64 \
             libdbus-1-3:arm64 libasound2t64:arm64 libasound2:arm64 \
-            libffi8:arm64 libx11-6:arm64 libxext6:arm64 libxfixes3:arm64 \
+            libffi8:arm64 libffi7:arm64 libx11-6:arm64 libxext6:arm64 libxfixes3:arm64 \
             libxrender1:arm64 libxcb1:arm64 \
             libgles2:arm64 libgles2-mesa-dev:arm64 libgles-dev:arm64 \
             libgl1-mesa-dev:arm64 libegl1-mesa-dev:arm64 libgl-dev:arm64; do
@@ -104,6 +177,27 @@ file "$BUILD_DIR/carnivores_gl" | grep -qi "aarch64" \
     || die "carnivores_gl NAO e ARM aarch64 - abortando"
 file "$BUILD_DIR/CarnivoresMenu" | grep -qi "aarch64" \
     || die "CarnivoresMenu NAO e ARM aarch64 - abortando"
+
+# ---------------------------------------------------------------- glibc check
+# ArkOS 2.0 = glibc 2.30. Anything requiring more will not even
+# start there (loader error before main). Report the maximum
+# GLIBC version needed by each binary; the focal Docker build
+# should peak at <= 2.30 (typically 2.29 or lower).
+OBJDUMP_BIN="$(command -v aarch64-linux-gnu-objdump || command -v objdump || true)"
+max_glibc_of() {
+    [ -n "$OBJDUMP_BIN" ] || { echo "?"; return; }
+    local v
+    v="$("$OBJDUMP_BIN" -T "$1" 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1 || true)"
+    echo "${v:-none}"
+}
+ver_gt() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }
+for bin in "$BUILD_DIR/carnivores_gl" "$BUILD_DIR/CarnivoresMenu"; do
+    mv="$(max_glibc_of "$bin")"
+    log "GLIBC maximo de $(basename "$bin"): $mv"
+    if [ "$mv" != "none" ] && [ "$mv" != "?" ] && ver_gt "$mv" "2.30"; then
+        log "AVISO: $mv > 2.30 - este binario NAO roda em ArkOS 2.0. Rebuild via Docker focal (padrao) para corrigir."
+    fi
+done
 
 # ---------------------------------------------------------------- HUNTDAT
 HUNTDAT_SRC="${CARN_HUNTDAT:-}"
@@ -303,6 +397,24 @@ while IFS= read -r link; do
 done < <(find "$OUT_DIR" -type l)
 if find "$OUT_DIR" -type l | grep -q .; then
     die "symlinks restantes no pacote (cartao SD nao suporta): remova manualmente"
+fi
+
+# Same glibc ceiling applies to the bundled shared libs: report
+# the worst offender so an over-new lib cannot sneak into the
+# package (it would break dlopen/loading on ArkOS 2.0).
+if [ -n "$OBJDUMP_BIN" ]; then
+    worst_lib_glibc="none"
+    for lf in "$GAME_DIR"/lib/*; do
+        [ -f "$lf" ] || continue
+        lv="$(max_glibc_of "$lf")"
+        if [ "$lv" != "none" ] && [ "$lv" != "?" ] && { [ "$worst_lib_glibc" = "none" ] || ver_gt "$lv" "$worst_lib_glibc"; }; then
+            worst_lib_glibc="$lv"
+        fi
+    done
+    log "GLIBC maximo entre as libs bundladas: $worst_lib_glibc"
+    if [ "$worst_lib_glibc" != "none" ] && ver_gt "$worst_lib_glibc" "2.30"; then
+        log "AVISO: alguma lib bundlada exige GLIBC $worst_lib_glibc > 2.30 e pode falhar em ArkOS 2.0."
+    fi
 fi
 
 log "Pacote pronto:"

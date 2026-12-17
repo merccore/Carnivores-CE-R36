@@ -5,6 +5,7 @@ build-linux/
 build-es/
 build-arm64/
 dist-r36h/
+.carn-sysroot-focal/
 BUILD/obj/
 .idea/
 

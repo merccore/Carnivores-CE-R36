@@ -24,6 +24,21 @@ to test the ES renderer anywhere.
 
 ### Cross-compiling
 
+> **glibc compatibility (important):** ArkOS 2.0 (R36S/R36H
+> family) ships **glibc 2.30**. A cross build made on a current
+> host (Ubuntu 24.04, glibc 2.38+) produces binaries that refuse
+> to start there (`version 'GLIBC_2.38' not found`). Following
+> the PortMaster wiki's build-environment guidance, the packaged
+> build therefore runs inside an **Ubuntu 20.04 (focal) Docker
+> container** by default — `build-r36.sh` detects Docker
+> (including Docker Desktop from WSL2) and uses it automatically,
+> falling back to the host cross-compiler only with a loud
+> warning (`CARN_BUILDER=native` forces the fallback). After
+> every build the script prints the maximum GLIBC version each
+> binary and bundled lib requires; it must be **≤ 2.30**. A
+> focal-built binary also runs unchanged on newer firmwares
+> (R36H/ArkOS current, ROCKNIX, muOS, …).
+
 With an aarch64 sysroot that contains SDL2 (KMSDRM build) and
 GLES headers:
 
